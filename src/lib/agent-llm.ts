@@ -1,0 +1,345 @@
+/**
+ * LLM-powered Agent — emits A2UI v0.9 protocol messages.
+ *
+ * The LLM outputs a single JSON with `components` (flat graph) and
+ * `dataModel` (separate data). The server splits this into proper
+ * A2UI messages: createSurface → updateComponents → updateDataModel.
+ */
+
+import OpenAI from "openai";
+import type {
+  ChatCompletionTool,
+  ChatCompletionMessageParam,
+} from "openai/resources/chat/completions";
+import type { A2UIMessage, ClientAction } from "./a2ui-types";
+import { getLeagueTeams, searchTeams, getTeamStatistics } from "./football-api";
+import { searchByColor, searchByCountry, searchByLeague } from "./club-colors";
+import { SYSTEM_PROMPT, buildDetailPrompt } from "./prompts/system-prompt";
+
+function getOpenAI() {
+  return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+}
+
+const CURRENT_SEASON = 2024;
+const SURFACE_ID = "crest-finder";
+const CATALOG_ID = "football-crest-catalog";
+const MAX_TOOL_ROUNDS = 5;
+
+// -- Tools ------------------------------------------------------------------
+
+const tools: ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "get_league_teams",
+      description:
+        "Get all teams in a football league for the 2024/25 season. " +
+        "Returns team names, logo URLs, country, venue (name, city, capacity, image URL, address). " +
+        "League IDs: 78=Bundesliga, 79=2.Bundesliga, 80=3.Liga, " +
+        "39=Premier League, 40=Championship, " +
+        "140=La Liga, 141=Segunda, 135=Serie A, 136=Serie B, " +
+        "61=Ligue 1, 62=Ligue 2, 88=Eredivisie, 94=Primeira Liga, " +
+        "2=Champions League, 3=Europa League, 848=Conference League. " +
+        "You can call this multiple times for different leagues.",
+      parameters: {
+        type: "object",
+        properties: {
+          league_id: {
+            type: "number",
+            description: "The league ID, e.g. 78 for Bundesliga",
+          },
+        },
+        required: ["league_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_teams",
+      description:
+        "Search for football teams by name (partial match). Returns matching teams with logo URL, country, and full venue info (name, city, capacity, stadium image URL, address).",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Team name to search for" },
+        },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_by_color",
+      description:
+        "Search for football clubs by crest/kit color. Returns clubs whose colors match ALL provided colors. " +
+        "Available colors: red, blue, white, black, yellow, green, gold, orange, purple, navy, maroon, claret, sky blue, brown, pink. " +
+        "Covers Bundesliga, 2. Bundesliga, 3. Liga, Premier League, La Liga, Serie A, Ligue 1, Eredivisie, Primeira Liga.",
+      parameters: {
+        type: "object",
+        properties: {
+          colors: {
+            type: "array",
+            items: { type: "string" },
+            description: 'Colors to search for, e.g. ["red", "white"]',
+          },
+        },
+        required: ["colors"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_by_country",
+      description: "Search clubs by country from the color database. Returns club names, colors, and hex values.",
+      parameters: {
+        type: "object",
+        properties: {
+          country: { type: "string", description: "Country name, e.g. 'Germany'" },
+        },
+        required: ["country"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "search_by_league",
+      description: "Search clubs by league name from the color database. Returns club names, colors, and hex values.",
+      parameters: {
+        type: "object",
+        properties: {
+          league: { type: "string", description: "League name, e.g. 'Bundesliga'" },
+        },
+        required: ["league"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_team_stats",
+      description:
+        "Get season statistics for a specific team in a league. " +
+        "Returns wins, draws, losses, goals scored/conceded, recent form (string like 'WWDLW'), " +
+        "clean sheets, biggest win/loss streaks. Requires team_id AND league_id.",
+      parameters: {
+        type: "object",
+        properties: {
+          team_id: { type: "number", description: "Team ID from the API" },
+          league_id: {
+            type: "number",
+            description: "League ID (78=Bundesliga, 39=PL, 140=La Liga, 135=Serie A, 61=Ligue 1, etc.)",
+          },
+        },
+        required: ["team_id", "league_id"],
+      },
+    },
+  },
+];
+
+// -- Tool handler map -------------------------------------------------------
+
+const toolHandlers: Record<string, (args: Record<string, unknown>) => Promise<string>> = {
+  get_league_teams: (args) =>
+    getLeagueTeams(Number(args.league_id), CURRENT_SEASON).then(JSON.stringify),
+  search_teams: (args) =>
+    searchTeams(String(args.name)).then(JSON.stringify),
+  search_by_color: (args) =>
+    Promise.resolve(JSON.stringify(searchByColor(args.colors as string[]))),
+  search_by_country: (args) =>
+    Promise.resolve(JSON.stringify(searchByCountry(String(args.country)))),
+  search_by_league: (args) =>
+    Promise.resolve(JSON.stringify(searchByLeague(String(args.league)))),
+  get_team_stats: (args) =>
+    getTeamStatistics(Number(args.team_id), Number(args.league_id), CURRENT_SEASON).then(JSON.stringify),
+};
+
+async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
+  const handler = toolHandlers[name];
+  if (!handler) return JSON.stringify({ error: `Unknown tool: ${name}` });
+
+  try {
+    return await handler(args);
+  } catch (err) {
+    return JSON.stringify({ error: String(err) });
+  }
+}
+
+// -- Error surface ----------------------------------------------------------
+
+function errorMessages(message: string): A2UIMessage[] {
+  return [
+    {
+      version: "v0.9",
+      createSurface: { surfaceId: SURFACE_ID, catalogId: CATALOG_ID },
+    },
+    {
+      version: "v0.9",
+      updateComponents: {
+        surfaceId: SURFACE_ID,
+        components: [
+          { id: "root", component: "Column", children: ["err_title", "err_msg"] },
+          { id: "err_title", component: "Text", text: "Configuration Required", variant: "h2" },
+          { id: "err_msg", component: "Text", text: message, variant: "body" },
+        ],
+      },
+    },
+  ];
+}
+
+// -- Main entry point -------------------------------------------------------
+
+export async function processQuery(
+  query: string,
+  action: ClientAction | null,
+  send: (msg: A2UIMessage) => void
+): Promise<void> {
+  if (!process.env.OPENAI_API_KEY) {
+    for (const m of errorMessages("Please set OPENAI_API_KEY in .env.local")) send(m);
+    return;
+  }
+  if (!process.env.API_FOOTBALL_KEY) {
+    for (const m of errorMessages("Please set API_FOOTBALL_KEY in .env.local — register free at api-football.com")) send(m);
+    return;
+  }
+
+  try {
+    const userMessage = action
+      ? buildDetailPrompt(action.action.name, action.action.context)
+      : query;
+
+    const messages: ChatCompletionMessageParam[] = [
+      { role: "system", content: SYSTEM_PROMPT },
+      { role: "user", content: userMessage },
+    ];
+
+    const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
+    const openai = getOpenAI();
+
+    // Phase 1: Tool calling loop
+    let response = await openai.chat.completions.create({
+      model,
+      messages,
+      tools,
+      temperature: 0.3,
+    });
+
+    let message = response.choices[0]?.message;
+    if (!message) throw new Error("Empty response from OpenAI");
+
+    let rounds = 0;
+    while (message.tool_calls && message.tool_calls.length > 0 && rounds < MAX_TOOL_ROUNDS) {
+      rounds++;
+      const toolCalls = message.tool_calls.filter(
+        (tc): tc is Extract<typeof tc, { type: "function" }> => tc.type === "function"
+      );
+      console.log(
+        `[Agent] Tool call round ${rounds}:`,
+        toolCalls.map((tc) => `${tc.function.name}(${tc.function.arguments})`).join(", ")
+      );
+
+      messages.push(message);
+
+      const toolResults = await Promise.all(
+        toolCalls.map(async (toolCall) => {
+          const args = JSON.parse(toolCall.function.arguments);
+          const result = await executeTool(toolCall.function.name, args);
+          return {
+            role: "tool" as const,
+            tool_call_id: toolCall.id,
+            content: result,
+          };
+        })
+      );
+
+      messages.push(...toolResults);
+
+      const isLastRound = rounds >= MAX_TOOL_ROUNDS - 1;
+      response = await openai.chat.completions.create({
+        model,
+        messages,
+        ...(isLastRound ? {} : { tools }),
+        temperature: 0.3,
+      });
+
+      message = response.choices[0]?.message;
+      if (!message) throw new Error("Empty response from OpenAI");
+    }
+
+    // Phase 2: Get final JSON
+    let content = message.content;
+
+    if (!content) {
+      messages.push({
+        role: "user",
+        content:
+          'Now build the A2UI JSON response from the data. Return ONLY the JSON object with "components" and "dataModel" keys.',
+      });
+
+      const finalResponse = await openai.chat.completions.create({
+        model,
+        messages,
+        temperature: 0.3,
+        response_format: { type: "json_object" },
+      });
+
+      content = finalResponse.choices[0]?.message?.content;
+    }
+
+    if (!content) throw new Error("No content in final response");
+
+    // Parse and split into A2UI messages
+    const cleaned = content
+      .replace(/^```(?:json)?\s*\n?/i, "")
+      .replace(/\n?```\s*$/i, "")
+      .trim();
+    const parsed = JSON.parse(cleaned) as {
+      components: Array<{ id: string; component: string; [k: string]: unknown }>;
+      dataModel: Record<string, unknown>;
+    };
+
+    // Ensure root exists
+    if (!parsed.components.some((c) => c.id === "root")) {
+      parsed.components.unshift({
+        id: "root",
+        component: "Column",
+        children: parsed.components.filter((c) => c.id !== "root").map((c) => c.id),
+      });
+    }
+
+    // Emit A2UI protocol messages
+    send({
+      version: "v0.9",
+      createSurface: {
+        surfaceId: SURFACE_ID,
+        catalogId: CATALOG_ID,
+        sendDataModel: true,
+      },
+    });
+
+    send({
+      version: "v0.9",
+      updateComponents: {
+        surfaceId: SURFACE_ID,
+        components: parsed.components,
+      },
+    });
+
+    if (parsed.dataModel) {
+      send({
+        version: "v0.9",
+        updateDataModel: {
+          surfaceId: SURFACE_ID,
+          value: parsed.dataModel,
+        },
+      });
+    }
+  } catch (error) {
+    console.error("LLM agent error:", error);
+    const msg = error instanceof Error ? error.message : "Unknown error";
+    for (const m of errorMessages(`Something went wrong: ${msg}`)) send(m);
+  }
+}

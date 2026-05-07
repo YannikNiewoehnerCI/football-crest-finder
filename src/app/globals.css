@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+@theme {
+  /* Cologne Intelligence brand colors */
+  --color-ci-yellow: #ffed00;
+  --color-ci-yellow-light: #fff566;
+  --color-ci-yellow-dark: #e6d500;
+  --color-ci-grey: #706369;
+  --color-ci-grey-light: #8a7d83;
+  --color-ci-grey-dark: #564b51;
+
+  /* Neutral palette (dark UI) */
+  --color-surface: #18151a;
+  --color-surface-raised: #231f26;
+  --color-surface-overlay: #2e2a31;
+  --color-border: #3a353d;
+  --color-border-hover: #4d474f;
+  --color-text-primary: #f5f3f4;
+  --color-text-secondary: #a8a0a4;
+  --color-text-muted: #706369;
+}
