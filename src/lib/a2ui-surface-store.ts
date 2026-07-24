@@ -2,10 +2,7 @@
 
 import { useReducer, useRef, useEffect, useCallback } from "react";
 import { DataModel } from "./a2ui-data-model";
-import type {
-  A2UIComponent,
-  A2UIMessage,
-} from "./a2ui-types";
+import type { A2UIComponent, A2UIMessage } from "./a2ui-types";
 import {
   isCreateSurface,
   isUpdateComponents,
@@ -25,88 +22,89 @@ export interface SurfaceState {
   ready: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Reducer for the component map
-// ---------------------------------------------------------------------------
-
-type SurfaceAction =
-  | { type: "create"; surfaceId: string; catalogId: string }
-  | { type: "upsert"; components: A2UIComponent[] }
-  | { type: "reset" };
-
-function reducer(
-  state: Map<string, A2UIComponent>,
-  action: SurfaceAction
-): Map<string, A2UIComponent> {
-  switch (action.type) {
-    case "create":
-      return new Map();
-    case "upsert": {
-      const next = new Map(state);
-      for (const c of action.components) {
-        next.set(c.id, c);
-      }
-      return next;
-    }
-    case "reset":
-      return new Map();
-  }
+interface SurfaceRecord {
+  surfaceId: string;
+  catalogId: string | null;
+  components: Map<string, A2UIComponent>;
+  dataModel: DataModel;
 }
 
 // ---------------------------------------------------------------------------
-// Hook
+// Hook — manages MULTIPLE surfaces keyed by surfaceId.
+//
+// A2UI surfaces are addressable: every protocol message carries a surfaceId,
+// so several surfaces can coexist and stay interactive. Earlier chat turns
+// keep their rendered views alive; updates always target their own surface.
 // ---------------------------------------------------------------------------
 
-export function useSurface() {
-  const [components, dispatch] = useReducer(reducer, new Map<string, A2UIComponent>());
-  const dataModelRef = useRef(new DataModel());
-  const surfaceIdRef = useRef<string | null>(null);
-  const catalogIdRef = useRef<string | null>(null);
+export function useSurfaces() {
+  const surfacesRef = useRef(new Map<string, SurfaceRecord>());
+  const unsubsRef = useRef(new Map<string, () => void>());
   const [, forceRender] = useReducer((x: number) => x + 1, 0);
 
-  // Subscribe to data model changes to trigger re-renders
   useEffect(() => {
-    return dataModelRef.current.subscribe(() => forceRender());
+    const unsubs = unsubsRef.current;
+    return () => unsubs.forEach((unsub) => unsub());
   }, []);
 
   const processMessage = useCallback((msg: A2UIMessage) => {
+    const surfaces = surfacesRef.current;
+    const unsubs = unsubsRef.current;
+
     if (isCreateSurface(msg)) {
-      surfaceIdRef.current = msg.createSurface.surfaceId;
-      catalogIdRef.current = msg.createSurface.catalogId;
-      dataModelRef.current = new DataModel();
-      dispatch({ type: "create", surfaceId: msg.createSurface.surfaceId, catalogId: msg.createSurface.catalogId });
+      const { surfaceId, catalogId } = msg.createSurface;
+      unsubs.get(surfaceId)?.();
+      const dataModel = new DataModel();
+      unsubs.set(surfaceId, dataModel.subscribe(() => forceRender()));
+      surfaces.set(surfaceId, {
+        surfaceId,
+        catalogId,
+        components: new Map(),
+        dataModel,
+      });
     } else if (isUpdateComponents(msg)) {
-      dispatch({ type: "upsert", components: msg.updateComponents.components });
-    } else if (isUpdateDataModel(msg)) {
-      const { path, value } = msg.updateDataModel;
-      if (!path || path === "/") {
-        dataModelRef.current.replace(value);
-      } else {
-        dataModelRef.current.set(path, value);
+      const record = surfaces.get(msg.updateComponents.surfaceId);
+      if (!record) return;
+      for (const c of msg.updateComponents.components) {
+        record.components.set(c.id, c);
       }
-      forceRender();
+    } else if (isUpdateDataModel(msg)) {
+      const record = surfaces.get(msg.updateDataModel.surfaceId);
+      if (!record) return;
+      const { path, value } = msg.updateDataModel;
+      if (value === undefined) {
+        // Spec: omitting `value` removes the key at `path`.
+        record.dataModel.delete(path ?? "/");
+      } else if (!path || path === "/") {
+        record.dataModel.replace(value);
+      } else {
+        record.dataModel.set(path, value);
+      }
     } else if (isDeleteSurface(msg)) {
-      surfaceIdRef.current = null;
-      catalogIdRef.current = null;
-      dataModelRef.current = new DataModel();
-      dispatch({ type: "reset" });
+      const { surfaceId } = msg.deleteSurface;
+      unsubs.get(surfaceId)?.();
+      unsubs.delete(surfaceId);
+      surfaces.delete(surfaceId);
     }
+    forceRender();
   }, []);
 
-  const reset = useCallback(() => {
-    surfaceIdRef.current = null;
-    catalogIdRef.current = null;
-    dataModelRef.current = new DataModel();
-    dispatch({ type: "reset" });
+  /** Snapshot a surface for rendering; null if it doesn't exist. */
+  const getSurface = useCallback((surfaceId: string): SurfaceState | null => {
+    const record = surfacesRef.current.get(surfaceId);
+    if (!record) return null;
+    return {
+      surfaceId: record.surfaceId,
+      catalogId: record.catalogId,
+      components: record.components,
+      dataModel: record.dataModel,
+      ready: record.components.has("root"),
+    };
   }, []);
 
-  const surface: SurfaceState = {
-    surfaceId: surfaceIdRef.current,
-    catalogId: catalogIdRef.current,
-    components,
-    dataModel: dataModelRef.current,
-    ready: components.has("root"),
+  return {
+    processMessage,
+    getSurface,
+    surfaceCount: surfacesRef.current.size,
   };
-
-  return { surface, processMessage, reset };
 }

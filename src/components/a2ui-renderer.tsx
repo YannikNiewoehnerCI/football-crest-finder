@@ -90,7 +90,7 @@ function RenderNode({
     }
 
     onAction({
-      version: "v0.9",
+      version: "v0.9.1",
       action: {
         name: action.event.name,
         surfaceId: surface.surfaceId || "",

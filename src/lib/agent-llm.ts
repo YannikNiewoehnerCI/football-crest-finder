@@ -1,5 +1,5 @@
 /**
- * LLM-powered Agent — emits A2UI v0.9 protocol messages.
+ * LLM-powered Agent — emits A2UI v0.9.1 protocol messages.
  *
  * The LLM outputs a single JSON with `components` (flat graph) and
  * `dataModel` (separate data). The server splits this into proper
@@ -11,9 +11,10 @@ import type {
   ChatCompletionTool,
   ChatCompletionMessageParam,
 } from "openai/resources/chat/completions";
-import type { A2UIMessage, ClientAction } from "./a2ui-types";
+import type { A2UIMessage, StreamMessage, ClientAction, ChatHistoryEntry, ActiveSurfaceInfo } from "./a2ui-types";
 import { getLeagueTeams, searchTeams, getTeamStatistics } from "./football-api";
 import { searchByColor, searchByCountry, searchByLeague } from "./club-colors";
+import { getCurrentWeather } from "./weather-api";
 import { SYSTEM_PROMPT, buildDetailPrompt } from "./prompts/system-prompt";
 
 function getOpenAI() {
@@ -21,9 +22,18 @@ function getOpenAI() {
 }
 
 const CURRENT_SEASON = 2024;
-const SURFACE_ID = "crest-finder";
 const CATALOG_ID = "football-crest-catalog";
 const MAX_TOOL_ROUNDS = 5;
+
+/**
+ * Each response gets its own surface. A2UI surfaces are addressable by ID,
+ * so multiple surfaces can coexist — earlier views in the chat stay alive
+ * instead of being replaced.
+ */
+let surfaceCounter = 0;
+function newSurfaceId(): string {
+  return `crest-finder-${Date.now().toString(36)}-${++surfaceCounter}`;
+}
 
 // -- Tools ------------------------------------------------------------------
 
@@ -120,6 +130,22 @@ const tools: ChatCompletionTool[] = [
   {
     type: "function",
     function: {
+      name: "get_weather",
+      description:
+        "Get the current weather and today's forecast for a city (temperature, conditions, wind, precipitation probability). " +
+        "Use this for conversational weather questions — answer with responseType 'text' afterwards.",
+      parameters: {
+        type: "object",
+        properties: {
+          city: { type: "string", description: "City name, e.g. 'Aachen'" },
+        },
+        required: ["city"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "get_team_stats",
       description:
         "Get season statistics for a specific team in a league. " +
@@ -155,6 +181,8 @@ const toolHandlers: Record<string, (args: Record<string, unknown>) => Promise<st
     Promise.resolve(JSON.stringify(searchByLeague(String(args.league)))),
   get_team_stats: (args) =>
     getTeamStatistics(Number(args.team_id), Number(args.league_id), CURRENT_SEASON).then(JSON.stringify),
+  get_weather: (args) =>
+    getCurrentWeather(String(args.city)).then(JSON.stringify),
 };
 
 async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
@@ -170,16 +198,16 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
 
 // -- Error surface ----------------------------------------------------------
 
-function errorMessages(message: string): A2UIMessage[] {
+function errorMessages(message: string, surfaceId: string): A2UIMessage[] {
   return [
     {
-      version: "v0.9",
-      createSurface: { surfaceId: SURFACE_ID, catalogId: CATALOG_ID },
+      version: "v0.9.1",
+      createSurface: { surfaceId, catalogId: CATALOG_ID },
     },
     {
-      version: "v0.9",
+      version: "v0.9.1",
       updateComponents: {
-        surfaceId: SURFACE_ID,
+        surfaceId,
         components: [
           { id: "root", component: "Column", children: ["err_title", "err_msg"] },
           { id: "err_title", component: "Text", text: "Configuration Required", variant: "h2" },
@@ -195,14 +223,18 @@ function errorMessages(message: string): A2UIMessage[] {
 export async function processQuery(
   query: string,
   action: ClientAction | null,
-  send: (msg: A2UIMessage) => void
+  history: ChatHistoryEntry[],
+  activeSurfaces: ActiveSurfaceInfo[],
+  send: (msg: StreamMessage) => void
 ): Promise<void> {
+  const surfaceId = newSurfaceId();
+
   if (!process.env.OPENAI_API_KEY) {
-    for (const m of errorMessages("Please set OPENAI_API_KEY in .env.local")) send(m);
+    for (const m of errorMessages("Please set OPENAI_API_KEY in .env.local", surfaceId)) send(m);
     return;
   }
   if (!process.env.API_FOOTBALL_KEY) {
-    for (const m of errorMessages("Please set API_FOOTBALL_KEY in .env.local — register free at api-football.com")) send(m);
+    for (const m of errorMessages("Please set API_FOOTBALL_KEY in .env.local — register free at api-football.com", surfaceId)) send(m);
     return;
   }
 
@@ -213,8 +245,24 @@ export async function processQuery(
 
     const messages: ChatCompletionMessageParam[] = [
       { role: "system", content: SYSTEM_PROMPT },
-      { role: "user", content: userMessage },
+      ...history.slice(-10).map((h): ChatCompletionMessageParam => ({
+        role: h.role,
+        content: h.content,
+      })),
     ];
+
+    // Tell the model which surfaces are on screen and updatable.
+    if (activeSurfaces.length > 0) {
+      const listing = activeSurfaces
+        .map((s) => `- surfaceId "${s.surfaceId}", current dataModel: ${JSON.stringify(s.dataModel).slice(0, 6000)}`)
+        .join("\n");
+      messages.push({
+        role: "system",
+        content: `ACTIVE SURFACES (may be updated in place with responseType "update"):\n${listing}`,
+      });
+    }
+
+    messages.push({ role: "user", content: userMessage });
 
     const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
     const openai = getOpenAI();
@@ -276,7 +324,7 @@ export async function processQuery(
       messages.push({
         role: "user",
         content:
-          'Now build the A2UI JSON response from the data. Return ONLY the JSON object with "components" and "dataModel" keys.',
+          'Now build the JSON response from the data. Return ONLY the JSON object — either {"responseType": "text", "text": ...} or {"responseType": "ui", "components": [...], "dataModel": {...}}.',
       });
 
       const finalResponse = await openai.chat.completions.create({
@@ -291,15 +339,70 @@ export async function processQuery(
 
     if (!content) throw new Error("No content in final response");
 
-    // Parse and split into A2UI messages
+    // Parse the response. Two shapes are possible: a plain text answer
+    // or an A2UI payload (components + dataModel).
     const cleaned = content
       .replace(/^```(?:json)?\s*\n?/i, "")
       .replace(/\n?```\s*$/i, "")
       .trim();
-    const parsed = JSON.parse(cleaned) as {
-      components: Array<{ id: string; component: string; [k: string]: unknown }>;
-      dataModel: Record<string, unknown>;
+
+    let parsed: {
+      responseType?: string;
+      text?: string;
+      surfaceId?: string;
+      note?: string;
+      components?: Array<{ id: string; component: string; [k: string]: unknown }>;
+      dataModel?: Record<string, unknown>;
     };
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch {
+      // Model ignored the JSON contract — treat the raw content as a text answer.
+      send({ version: "v0.9.1", agentText: { text: cleaned } });
+      return;
+    }
+
+    if (parsed.responseType === "text" || (typeof parsed.text === "string" && !parsed.components)) {
+      send({ version: "v0.9.1", agentText: { text: parsed.text ?? "" } });
+      return;
+    }
+
+    // In-place update of an existing surface — no createSurface, the
+    // messages target the surface that is already rendered.
+    if (parsed.responseType === "update" && typeof parsed.surfaceId === "string") {
+      const target = parsed.surfaceId;
+      const known = activeSurfaces.some((s) => s.surfaceId === target);
+      if (known) {
+        if (Array.isArray(parsed.components) && parsed.components.length > 0) {
+          send({
+            version: "v0.9.1",
+            updateComponents: { surfaceId: target, components: parsed.components },
+          });
+        }
+        if (parsed.dataModel) {
+          send({
+            version: "v0.9.1",
+            updateDataModel: { surfaceId: target, value: parsed.dataModel },
+          });
+        }
+        if (parsed.note) {
+          send({ version: "v0.9.1", agentText: { text: parsed.note } });
+        }
+        return;
+      }
+      // Unknown target: fall through and render as a new surface if possible.
+      if (!Array.isArray(parsed.components) || parsed.components.length === 0) {
+        send({
+          version: "v0.9.1",
+          agentText: { text: parsed.note || "I couldn't find the view to update — please try again." },
+        });
+        return;
+      }
+    }
+
+    if (!Array.isArray(parsed.components)) {
+      throw new Error("Response has neither text nor components");
+    }
 
     // Ensure root exists
     if (!parsed.components.some((c) => c.id === "root")) {
@@ -312,27 +415,27 @@ export async function processQuery(
 
     // Emit A2UI protocol messages
     send({
-      version: "v0.9",
+      version: "v0.9.1",
       createSurface: {
-        surfaceId: SURFACE_ID,
+        surfaceId,
         catalogId: CATALOG_ID,
         sendDataModel: true,
       },
     });
 
     send({
-      version: "v0.9",
+      version: "v0.9.1",
       updateComponents: {
-        surfaceId: SURFACE_ID,
+        surfaceId,
         components: parsed.components,
       },
     });
 
     if (parsed.dataModel) {
       send({
-        version: "v0.9",
+        version: "v0.9.1",
         updateDataModel: {
-          surfaceId: SURFACE_ID,
+          surfaceId,
           value: parsed.dataModel,
         },
       });
@@ -340,6 +443,6 @@ export async function processQuery(
   } catch (error) {
     console.error("LLM agent error:", error);
     const msg = error instanceof Error ? error.message : "Unknown error";
-    for (const m of errorMessages(`Something went wrong: ${msg}`)) send(m);
+    for (const m of errorMessages(`Something went wrong: ${msg}`, surfaceId)) send(m);
   }
 }

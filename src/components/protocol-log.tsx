@@ -1,11 +1,12 @@
 "use client";
 
-import type { A2UIMessage } from "@/lib/a2ui-types";
+import type { StreamMessage } from "@/lib/a2ui-types";
 
-function getMessageType(msg: A2UIMessage): string {
+function getMessageType(msg: StreamMessage): string {
   if ("createSurface" in msg) return "createSurface";
   if ("updateComponents" in msg) return "updateComponents";
   if ("updateDataModel" in msg) return "updateDataModel";
+  if ("agentText" in msg) return "agentText (app-level)";
   return "deleteSurface";
 }
 
@@ -13,10 +14,11 @@ const typeColors: Record<string, string> = {
   createSurface: "text-green-400",
   updateComponents: "text-ci-yellow",
   updateDataModel: "text-purple-400",
+  "agentText (app-level)": "text-sky-400",
   deleteSurface: "text-red-400",
 };
 
-export function ProtocolLog({ messages }: { messages: A2UIMessage[] }) {
+export function ProtocolLog({ messages }: { messages: StreamMessage[] }) {
   if (messages.length === 0) return null;
 
   return (

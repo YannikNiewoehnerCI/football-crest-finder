@@ -1,6 +1,6 @@
 # Football Crest Finder
 
-An educational prototype demonstrating the **Agent-to-UI (A2UI) v0.9** protocol — where an AI agent returns declarative JSON describing a UI, and the client renders it natively without the AI writing a single line of code.
+An educational prototype demonstrating the **Agent-to-UI (A2UI) v0.9.1** protocol — where an AI agent returns declarative JSON describing a UI, and the client renders it natively without the AI writing a single line of code.
 
 Built with Next.js, React, TypeScript, OpenAI GPT, and the API-Football API.
 
@@ -29,7 +29,7 @@ The agent initializes a rendering surface:
 
 ```json
 {
-  "version": "v0.9",
+  "version": "v0.9.1",
   "createSurface": {
     "surfaceId": "crest-finder",
     "catalogId": "football-crest-catalog",
@@ -181,7 +181,7 @@ The renderer supports these A2UI component types:
 
 | File | Role |
 |---|---|
-| `src/lib/a2ui-types.ts` | **The protocol** — A2UI v0.9 message types and component interfaces |
+| `src/lib/a2ui-types.ts` | **The protocol** — A2UI v0.9.1 message types and component interfaces |
 | `src/lib/prompts/system-prompt.ts` | **The instructions** — system prompt and detail view template |
 | `src/lib/agent-llm.ts` | **The brain** — LLM orchestration, tool calling loop, A2UI message emission |
 | `src/lib/football-api.ts` | **The data** — API-Football client for teams, venues, and statistics |
@@ -242,4 +242,4 @@ Clicking "View Details" on a club card triggers a second agent call that fetches
 ## Learn More
 
 - [A2UI Protocol](https://a2ui.org/) — the official specification by Google
-- [A2UI on GitHub](https://github.com/anthropics/A2UI) — reference implementation
+- [A2UI on GitHub](https://github.com/a2ui-project/a2ui) — spec and reference implementation (Google + community, Apache 2.0)
