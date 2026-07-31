@@ -13,19 +13,18 @@ import type { ComponentProps } from "@/lib/component-registry";
  */
 export function A2UIBarChart({ component, resolvers }: ComponentProps) {
   const title = resolvers.resolveString(component.title as string | { path: string } | undefined);
-  const barsRaw = component.bars;
+  // `bars` may be a literal array, a path binding to an array, and each
+  // bar's label/value/color may itself be a literal or a path binding.
+  const barsRaw = resolvers.resolveRaw(component.bars);
 
-  let bars: Array<{ label: string; value: number; color?: string }> = [];
-  if (barsRaw && typeof barsRaw === "object" && "path" in barsRaw) {
-    const resolved = resolvers.resolveString(barsRaw as { path: string });
-    try {
-      bars = typeof resolved === "string" && resolved ? JSON.parse(resolved) : [];
-    } catch {
-      bars = [];
-    }
-  } else if (Array.isArray(barsRaw)) {
-    bars = barsRaw;
-  }
+  const bars: Array<{ label: string; value: number; color?: string }> =
+    Array.isArray(barsRaw)
+      ? barsRaw.map((bar: Record<string, unknown>) => ({
+          label: resolvers.resolveString(bar?.label as string | { path: string } | undefined),
+          value: resolvers.resolveNumber(bar?.value as number | { path: string } | undefined),
+          color: resolvers.resolveString(bar?.color as string | { path: string } | undefined) || undefined,
+        }))
+      : [];
 
   if (bars.length === 0) {
     return <div className="text-sm text-text-muted">No chart data</div>;

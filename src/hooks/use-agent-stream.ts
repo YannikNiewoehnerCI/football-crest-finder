@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useSurfaces } from "@/lib/a2ui-surface-store";
 import type { StreamMessage, ClientAction, ChatHistoryEntry, ClientDataModelMetadata } from "@/lib/a2ui-types";
+import type { LayoutMode } from "@/lib/prompts/system-prompt";
 import { isAgentText } from "@/lib/a2ui-types";
 
 export interface ChatEntry {
@@ -27,7 +28,7 @@ function parseJsonlLine(line: string): StreamMessage | null {
 
 let nextEntryId = 1;
 
-export function useAgentStream() {
+export function useAgentStream(layoutMode: LayoutMode = "strict") {
   const [loading, setLoading] = useState(false);
   const [jsonLog, setJsonLog] = useState<StreamMessage[]>([]);
   const [entries, setEntries] = useState<ChatEntry[]>([]);
@@ -133,8 +134,8 @@ export function useAgentStream() {
 
       try {
         const body = action
-          ? { action, history, metadata }
-          : { query, history, metadata };
+          ? { action, history, metadata, layoutMode }
+          : { query, history, metadata, layoutMode };
 
         const response = await fetch("/api/agent", {
           method: "POST",
@@ -187,7 +188,7 @@ export function useAgentStream() {
         setLoading(false);
       }
     },
-    [processMessage]
+    [processMessage, layoutMode]
   );
 
   const submitQuery = useCallback(

@@ -123,10 +123,20 @@ function buildResolvers(
     return dataModel.get(pointer);
   }
 
+  function isBinding(value: unknown): value is { path: string } {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      "path" in value &&
+      typeof (value as { path: unknown }).path === "string"
+    );
+  }
+
   function resolveString(value: DynamicString | undefined): string {
     if (value == null) return "";
     if (typeof value === "string") return value;
-    if ("path" in value) {
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    if (isBinding(value)) {
       const resolved = resolvePath(value.path);
       return resolved != null ? String(resolved) : "";
     }
@@ -136,7 +146,8 @@ function buildResolvers(
   function resolveNumber(value: DynamicNumber | undefined): number {
     if (value == null) return 0;
     if (typeof value === "number") return value;
-    if ("path" in value) {
+    if (typeof value === "string") return Number(value) || 0;
+    if (isBinding(value)) {
       const resolved = resolvePath(value.path);
       return typeof resolved === "number" ? resolved : Number(resolved) || 0;
     }
@@ -146,8 +157,13 @@ function buildResolvers(
   function resolveBoolean(value: DynamicBoolean | undefined): boolean {
     if (value == null) return false;
     if (typeof value === "boolean") return value;
-    if ("path" in value) return !!resolvePath(value.path);
-    return false;
+    if (isBinding(value)) return !!resolvePath(value.path);
+    return !!value;
+  }
+
+  function resolveRaw(value: unknown): unknown {
+    if (isBinding(value)) return resolvePath(value.path);
+    return value;
   }
 
   function resolveChild(id: string | undefined): React.ReactNode {
@@ -202,5 +218,5 @@ function buildResolvers(
     });
   }
 
-  return { resolveString, resolveNumber, resolveBoolean, resolveChild, resolveChildren };
+  return { resolveString, resolveNumber, resolveBoolean, resolveRaw, resolveChild, resolveChildren };
 }

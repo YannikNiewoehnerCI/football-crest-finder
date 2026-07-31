@@ -15,7 +15,7 @@ import type { A2UIMessage, StreamMessage, ClientAction, ChatHistoryEntry, Active
 import { getLeagueTeams, searchTeams, getTeamStatistics } from "./football-api";
 import { searchByColor, searchByCountry, searchByLeague } from "./club-colors";
 import { getCurrentWeather } from "./weather-api";
-import { SYSTEM_PROMPT, buildDetailPrompt } from "./prompts/system-prompt";
+import { buildSystemPrompt, buildDetailPrompt, type LayoutMode } from "./prompts/system-prompt";
 
 function getOpenAI() {
   return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
@@ -225,7 +225,8 @@ export async function processQuery(
   action: ClientAction | null,
   history: ChatHistoryEntry[],
   activeSurfaces: ActiveSurfaceInfo[],
-  send: (msg: StreamMessage) => void
+  send: (msg: StreamMessage) => void,
+  layoutMode: LayoutMode = "strict"
 ): Promise<void> {
   const surfaceId = newSurfaceId();
 
@@ -240,11 +241,11 @@ export async function processQuery(
 
   try {
     const userMessage = action
-      ? buildDetailPrompt(action.action.name, action.action.context)
+      ? buildDetailPrompt(action.action.name, action.action.context, layoutMode)
       : query;
 
     const messages: ChatCompletionMessageParam[] = [
-      { role: "system", content: SYSTEM_PROMPT },
+      { role: "system", content: buildSystemPrompt(layoutMode) },
       ...history.slice(-10).map((h): ChatCompletionMessageParam => ({
         role: h.role,
         content: h.content,
@@ -266,13 +267,16 @@ export async function processQuery(
 
     const model = process.env.OPENAI_MODEL || "gpt-4o-mini";
     const openai = getOpenAI();
+    // Strict mode favors reproducible layouts; free mode trades that for
+    // variance — the temperature is the main lever besides the prompt.
+    const temperature = layoutMode === "free" ? 0.9 : 0.3;
 
     // Phase 1: Tool calling loop
     let response = await openai.chat.completions.create({
       model,
       messages,
       tools,
-      temperature: 0.3,
+      temperature,
     });
 
     let message = response.choices[0]?.message;
@@ -310,7 +314,7 @@ export async function processQuery(
         model,
         messages,
         ...(isLastRound ? {} : { tools }),
-        temperature: 0.3,
+        temperature,
       });
 
       message = response.choices[0]?.message;
@@ -330,7 +334,7 @@ export async function processQuery(
       const finalResponse = await openai.chat.completions.create({
         model,
         messages,
-        temperature: 0.3,
+        temperature,
         response_format: { type: "json_object" },
       });
 
@@ -364,6 +368,24 @@ export async function processQuery(
 
     if (parsed.responseType === "text" || (typeof parsed.text === "string" && !parsed.components)) {
       send({ version: "v0.9.1", agentText: { text: parsed.text ?? "" } });
+      return;
+    }
+
+    // Explicit dismissal of a rendered view — the fourth protocol message.
+    if (parsed.responseType === "delete" && typeof parsed.surfaceId === "string") {
+      const target = parsed.surfaceId;
+      const known = activeSurfaces.some((s) => s.surfaceId === target);
+      if (known) {
+        send({ version: "v0.9.1", deleteSurface: { surfaceId: target } });
+        if (parsed.note) {
+          send({ version: "v0.9.1", agentText: { text: parsed.note } });
+        }
+      } else {
+        send({
+          version: "v0.9.1",
+          agentText: { text: parsed.note || "I couldn't find the view to close — please try again." },
+        });
+      }
       return;
     }
 

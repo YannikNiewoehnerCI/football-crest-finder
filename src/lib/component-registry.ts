@@ -10,6 +10,8 @@ export interface ComponentResolvers {
   resolveString: (value: DynamicString | undefined) => string;
   resolveNumber: (value: DynamicNumber | undefined) => number;
   resolveBoolean: (value: DynamicBoolean | undefined) => boolean;
+  /** Resolves a path binding to the raw data-model value; literals pass through. */
+  resolveRaw: (value: unknown) => unknown;
   resolveChild: (id: string | undefined) => React.ReactNode;
   resolveChildren: (children: ChildList | undefined) => React.ReactNode[];
 }

@@ -12,6 +12,8 @@ import { A2UIChoicePicker } from "./choice-picker";
 import { A2UIBarChart } from "./bar-chart";
 import { A2UIStatCard } from "./stat-card";
 import { A2UIFormStreak } from "./form-streak";
+import { A2UIBadge } from "./badge";
+import { A2UITable } from "./table";
 
 let registered = false;
 
@@ -32,4 +34,6 @@ export function registerAllComponents() {
   register("BarChart", A2UIBarChart);
   register("StatCard", A2UIStatCard);
   register("FormStreak", A2UIFormStreak);
+  register("Badge", A2UIBadge);
+  register("Table", A2UITable);
 }

@@ -11,6 +11,7 @@
  */
 
 import { processQuery } from "@/lib/agent-llm";
+import type { LayoutMode } from "@/lib/prompts/system-prompt";
 import type {
   StreamMessage,
   ClientAction,
@@ -26,6 +27,7 @@ export async function POST(request: Request) {
   const query: string = body.query || "";
   const action: ClientAction | null = body.action || null;
   const history: ChatHistoryEntry[] = Array.isArray(body.history) ? body.history : [];
+  const layoutMode: LayoutMode = body.layoutMode === "free" ? "free" : "strict";
 
   const metadata: ClientDataModelMetadata | null =
     body.metadata && typeof body.metadata.surfaces === "object" ? body.metadata : null;
@@ -45,7 +47,7 @@ export async function POST(request: Request) {
       };
 
       try {
-        await processQuery(query, action, history, activeSurfaces, send);
+        await processQuery(query, action, history, activeSurfaces, send, layoutMode);
       } catch (err) {
         console.error("Stream error:", err);
       } finally {
